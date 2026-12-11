@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>行人掩码标注实测</title>
+<style>
+:root{color-scheme:light;font:16px system-ui,sans-serif;color:#1a2736;background:#eef2f6}
+body{max-width:1000px;margin:24px auto;padding:0 16px}h1{font-size:24px}
+section{background:#fff;border-radius:10px;padding:14px;margin-bottom:12px}
+button,select{font:inherit;padding:6px 10px;border:1px solid #aab7c4;border-radius:6px;background:white}
+button{cursor:pointer}button.primary{background:#155da3;color:white;border-color:#155da3}
+button:disabled{opacity:.5;cursor:default} .tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#stage{display:block;max-width:100%;max-height:64vh;object-fit:contain;margin:12px auto;background:#18293d;touch-action:none;cursor:crosshair}
+[hidden]{display:none!important}p{margin:8px 0}#status{font-weight:600}#hint{color:#44556b}
+</style>
+</head>
+<body>
+<h1>行人掩码标注实测</h1>
+<section><p>共 8 张图，每张只标可见的行人区域，一个人对应一个掩码。每题单独计时，加载完成后开始。请尽量保持相同的标注质量。</p>
+<p id="hint">从零标注时，先新建实例，再逐点圈出轮廓，点击「闭合并填充」。修正现有掩码时可用画笔和橡皮擦。</p>
+<button class="primary" id="start">开始实测</button> <button id="export" hidden>下载时间与掩码记录</button></section>
+<section id="workspace" hidden>
+<p id="status" role="status"></p>
+<div class="tools">
+<button id="add">新建实例</button>
+<label>实例 <select id="instances"></select></label>
+<button id="remove">删除当前实例</button>
+<label>工具 <select id="mode"><option value="polygon">多边形</option><option value="paint">画笔</option><option value="erase">橡皮擦</option></select></label>
+<label>笔宽 <input id="brush" type="range" min="3" max="90" value="18"></label>
+<button id="close">闭合并填充</button><button id="undo">撤销顶点</button>
+<button class="primary" id="finish">完成此图</button>
+</div>
+<canvas id="stage"></canvas></section>
+<script>
+"use strict";
+const cases = /* GENERATED_CASES */;
+const byId = id => document.getElementById(id);
+const stage = byId("stage"), previewContext = stage.getContext("2d"), select = byId("instances");
+const colors = ["#30a9ff", "#ffd26a", "#86e1a4", "#ed8af7", "#f48661"];
+const results = [];
+let index = -1, current, photo, layers, points, drawing, last, started;
+function canvas() {
+  const page = document.createElement("canvas");
+  page.width = current.width; page.height = current.height;
+  return page;
+}
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const source = new Image();
+    source.onload = () => resolve(source);
+    source.onerror = reject;
+    source.src = src;
+  });
+}
+async function advance() {
+  index++;
+  if (index === cases.length) {
+    byId("workspace").hidden = true;
+    byId("export").hidden = false;
+    byId("hint").textContent = "实测完成，请下载 JSON 记录。记录包括逐图标注耗时和最终掩码。";
+    return;
+  }
+  current = cases[index];
+  byId("workspace").hidden = true;
+  [photo, ...layers] = await Promise.all([current.image, ...current.masks].map(loadImage));
+  layers = layers.map(source => {const layer = canvas(); layer.getContext("2d").drawImage(source, 0, 0); return layer;});
+  points = []; drawing = false;
+  stage.width = current.width; stage.height = current.height;
+  byId("mode").value = "polygon";
+  byId("status").textContent = (index + 1) + " / " + cases.length + " · " + (current.assisted ? "复核预标注" : "从零标注");
+  sync(); render();
+  byId("workspace").hidden = false;
+  started = performance.now();
+}
+function sync(active = 0) {
+  select.replaceChildren(...layers.map((_, i) => new Option("行人 " + (i+1), i)));
+  if (layers.length) select.selectedIndex = Math.min(layers.length-1, active);
+  byId("remove").disabled = layers.length === 0;
+}
+function render() {
+  previewContext.drawImage(photo, 0, 0);
+  previewContext.globalAlpha = .48;
+  for (const layer of layers) previewContext.drawImage(layer, 0, 0);
+  previewContext.globalAlpha = 1;
+  if (points.length) {
+    previewContext.strokeStyle = "#ffcf54"; previewContext.lineWidth = 2;
+    previewContext.beginPath();
+    points.forEach(([x, y], i) => i ? previewContext.lineTo(x,y) : previewContext.moveTo(x,y));
+    previewContext.stroke();
+    for (const [x,y] of points) {
+      previewContext.beginPath(); previewContext.arc(x,y,3,0,2*Math.PI); previewContext.stroke();
+    }
+  }
+}
+function add() {
+  layers.push(canvas()); points = []; sync(layers.length-1); render();
+}
+function pointerPosition(event) {
+  const rect = stage.getBoundingClientRect();
+  return [(event.clientX-rect.left)*stage.width/rect.width, (event.clientY-rect.top)*stage.height/rect.height];
+}
+function paint(point) {
+  const ctx = layers[select.selectedIndex].getContext("2d");
+  ctx.globalCompositeOperation = byId("mode").value === "erase" ? "destination-out" : "source-over";
+  ctx.lineCap = "round"; ctx.lineWidth = +byId("brush").value;
+  ctx.strokeStyle = colors[select.selectedIndex % colors.length];
+  ctx.beginPath(); ctx.moveTo(...last); ctx.lineTo(point[0]+.001, point[1]); ctx.stroke();
+  ctx.globalCompositeOperation = "source-over"; last = point; render();
+}
+stage.addEventListener("pointerdown", event => {
+  if (!layers.length) add();
+  const point = pointerPosition(event);
+  if (byId("mode").value === "polygon") {points.push(point); render(); return;}
+  stage.setPointerCapture(event.pointerId); drawing = true; last = point; paint(point);
+});
+stage.addEventListener("pointermove", event => {if (drawing) paint(pointerPosition(event));});
+stage.addEventListener("pointerup", () => {drawing = false;});
+stage.addEventListener("lostpointercapture", () => {drawing = false;});
+function closePolygon() {
+  if (points.length < 3) return;
+  const ctx = layers[select.selectedIndex].getContext("2d");
+  ctx.fillStyle = colors[select.selectedIndex % colors.length];
+  ctx.beginPath();
+  points.forEach(([x,y], i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.closePath(); ctx.fill(); points = []; render();
+}
+function encode(layer) {
+  const {width, height} = layer;
+  const alpha = layer.getContext("2d").getImageData(0,0,width,height).data;
+  const counts = [];
+  let value = 0, length = 0, occupied = false;
+  for (let x = 0; x < width; x++) for (let y = 0; y < height; y++) {
+    const bit = +(alpha[(y*width+x)*4+3] > 127); occupied ||= Boolean(bit);
+    if (bit !== value) {counts.push(length); length = 0; value = bit;}
+    length++;
+  }
+  counts.push(length);
+  return occupied ? {size:[height,width], counts} : null;
+}
+function begin() {
+  byId("start").hidden = true;
+  advance().catch(error => {byId("hint").textContent = "图片加载失败。"; console.error(error);});
+}
+byId("start").onclick = begin;
+byId("add").onclick = add;
+byId("close").onclick = closePolygon;
+byId("undo").onclick = () => {points.pop(); render();};
+byId("remove").onclick = () => {if (select.selectedIndex >= 0) layers.splice(select.selectedIndex,1); points=[]; sync(); render();};
+select.onchange = () => {points=[]; render();};
+byId("finish").onclick = () => {
+  if (points.length && !confirm("还有未闭合轮廓，确认提交当前掩码吗？")) return;
+  const seconds = (performance.now()-started)/1000;
+  results.push({image_id:current.id, assisted:current.assisted, seconds, masks:layers.map(encode).filter(Boolean)});
+  advance().catch(error => {byId("hint").textContent = "图片加载失败。"; console.error(error);});
+};
+byId("export").onclick = () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify({results}, null, 2)], {type:"application/json"}));
+  const anchor = document.createElement("a"); anchor.href = url; anchor.download = "annotation-trial.json"; anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+</script>
+</body>
+</html>
